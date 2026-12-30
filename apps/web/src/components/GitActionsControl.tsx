@@ -1096,17 +1096,17 @@ function CheckoutGitActionsControl({
   const ignoreWhitespaceSetting = useClientSettings((settings) => settings.diffIgnoreWhitespace);
   const ignoreWhitespace =
     useDiffPanelSessionStore((state) => state.ignoreWhitespace) ?? ignoreWhitespaceSetting;
-  const { canReadFiles } = useFilesystemReadAccess(activeEnvironmentId, messages);
+  const {
+    canReadFiles,
+    isPending: isFileAccessPending,
+    connectionPhase,
+  } = useFilesystemReadAccess(activeEnvironmentId, messages);
+  const hasChangesTarget = showChanges && isRepo && activeEnvironmentId !== null && gitCwd !== null;
   // Same input and workspace revision as the Diff panel's branch query, so both read one
   // cached result, under the same status detail.
   const changesStatusRevision = branchChangesStatusRevision(gitStatusForActions) ?? null;
   const changesPreview = useEnvironmentQuery(
-    showChanges &&
-      isRepo &&
-      canReadFiles &&
-      changesStatusRevision !== null &&
-      activeEnvironmentId !== null &&
-      gitCwd !== null
+    hasChangesTarget && canReadFiles && changesStatusRevision !== null
       ? revisionedQuery(
           reviewEnvironment.diffPreview({
             environmentId: activeEnvironmentId,
@@ -1123,9 +1123,16 @@ function CheckoutGitActionsControl({
         )
       : null,
   );
+  // Reconnecting can leave a partial preview pending until the server comes back.
+  const waitingForPreview =
+    connectionPhase !== "connecting" &&
+    connectionPhase !== "reconnecting" &&
+    changesPreview.error === null &&
+    (changesPreview.isPending || (hasChangesTarget && isFileAccessPending));
   const resolvedChangesTotals = resolveChangesTotals(
     gitStatusForActions,
-    changesPreview.data?.sources.find((source) => source.kind === "branch-range"),
+    changesPreview.data,
+    waitingForPreview,
   );
   const changesTotals = resolvedChangesTotals ?? { insertions: 0, deletions: 0 };
   const changesBreakdown = resolvedChangesTotals?.breakdown ?? null;

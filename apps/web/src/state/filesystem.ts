@@ -24,7 +24,7 @@ export function useFilesystemReadAccess(
     resolve,
   );
   const environment = useEnvironmentConnection(environmentId);
-  return resolveFilesystemReadAccess(
+  const access = resolveFilesystemReadAccess(
     {
       isCatalogReady: environment.isReady,
       connection: environment.connection,
@@ -33,4 +33,8 @@ export function useFilesystemReadAccess(
     },
     resolve,
   );
+  return {
+    ...access,
+    ...(environment.connection ? { connectionPhase: environment.connection.phase } : {}),
+  };
 }

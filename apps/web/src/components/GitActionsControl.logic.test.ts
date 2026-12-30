@@ -231,6 +231,32 @@ describe("resolveAutoFeatureBranchName", () => {
 });
 
 describe("resolveChangesTotals", () => {
+  it("waits for untracked files without flashing status or partial counts", () => {
+    const gitStatus = status({
+      branchChanges: { baseRef: "main", insertions: 12, deletions: 4 },
+    });
+    const preview = {
+      sources: [
+        {
+          id: "branch-range",
+          kind: "branch-range" as const,
+          title: "Changes",
+          baseRef: "main",
+          headRef: null,
+          diff: "",
+          diffHash: "hash",
+          truncated: false,
+          files: [{ path: "a.ts", previousPath: null, additions: 7, deletions: 2 }],
+        },
+      ],
+    };
+    const partial = { ...preview, incomplete: true };
+    assert.isNull(resolveChangesTotals(gitStatus, null, true));
+    assert.isNull(resolveChangesTotals(gitStatus, partial, true));
+    assert.equal(resolveChangesTotals(gitStatus, partial, false)?.insertions, 12);
+    assert.equal(resolveChangesTotals(gitStatus, preview, true)?.insertions, 7);
+  });
+
   it("omits the file breakdown when workingTree.files are omitted and no branch preview is cached", () => {
     assert.deepEqual(
       resolveChangesTotals(
