@@ -13305,6 +13305,106 @@ describe("ClaudeAdapter subagents, workflows & native goals", () => {
     }).pipe(Effect.provide(layerAdapterTest)),
   );
 
+  it.effect.each(["start", "progress"] as const)(
+    "shows nested progress until native output when %s arrives first",
+    (first) =>
+      Effect.gen(function* () {
+        const h = yield* makeClaudeHarness();
+        yield* h.startTurn("Review the example.");
+        const startInner = (runId: string) =>
+          F.taskStarted({
+            taskId: "inner",
+            toolUseId: "inner-call",
+            taskType: "local_agent",
+            parentTaskId: "outer",
+            spawnDepth: 2,
+            isBackgrounded: false,
+            description: "Inner",
+            prompt: "Review.",
+            runId,
+          });
+        const step = (description: string) =>
+          F.taskProgress({ taskId: "inner", toolUseId: "inner-call", description });
+        yield* h.claude.emitAll([
+          F.assistantToolUse({
+            id: "outer-call",
+            name: "Agent",
+            input: { description: "Outer", prompt: "Check." },
+          }),
+          subagentStarted({ taskId: "outer", toolUseId: "outer-call", isBackgrounded: false }),
+          F.assistantToolUse(
+            { id: "inner-call", name: "Agent", input: { description: "Inner", prompt: "Review." } },
+            { parentToolUseId: "outer-call" },
+          ),
+          ...(first === "progress" ? [step("Reading")] : []),
+          startInner("run-1"),
+        ]);
+        const child = yield* h.harness.awaitEventOf(
+          "subagent.updated",
+          (e) => e.subagent.nativeTaskRef?.nativeId === "inner" && e.subagent.title === "Inner",
+        );
+        yield* h.claude.emitAll([
+          F.taskProgress({ taskId: "outer", toolUseId: "outer-call", description: "Checking" }),
+          step("Reading"),
+          step("Reading"),
+          startInner("run-1"),
+          step("Verifying"),
+          F.assistantText("Found the change.", { parentToolUseId: "inner-call" }),
+          startInner("run-1"),
+          step("Wrapping up"),
+        ]);
+        yield* h.harness.awaitEventOf(
+          "subagent.updated",
+          (e) => e.subagent.progress === "Wrapping up",
+        );
+        yield* h.claude.emitAll([
+          F.taskNotification({ taskId: "inner", toolUseId: "inner-call", summary: "Verified." }),
+          step("Late delivery"),
+          startInner("run-2"),
+          step("Checking again"),
+          F.taskNotification({ taskId: "inner", toolUseId: "inner-call", summary: "Rechecked." }),
+          F.taskNotification({ taskId: "outer", toolUseId: "outer-call", summary: "Finished." }),
+        ]);
+        yield* h.finishTurn("Done.");
+
+        yield* h.claude.emitAndWait(startInner("run-3"));
+        yield* h.awaitContinuation(1);
+        yield* h.startWakeTurn("Background task completed.", { providerTurnOrdinal: 2 });
+        yield* h.claude.emitAll([
+          step("Resumed while idle"),
+          F.taskNotification({
+            taskId: "inner",
+            toolUseId: "inner-call",
+            summary: "Finished again.",
+            runId: "run-3",
+          }),
+        ]);
+        yield* h.harness.awaitEventOf(
+          "subagent.updated",
+          (e) => e.subagent.result === "Finished again.",
+        );
+        const outer = h.harness
+          .eventsOf("subagent.updated")
+          .find((e) => e.subagent.nativeTaskRef?.nativeId === "outer");
+        const parents = h.harness
+          .eventsOf("node.updated")
+          .filter(({ node }) => node.id === child.subagent.id)
+          .map(({ node }) => node.parentNodeId);
+        assert.deepEqual([...new Set(parents)], [outer?.subagent.id]);
+        const notes = h.harness
+          .eventsOf("turn_item.updated")
+          .flatMap(({ turnItem }) => (turnItem.type === "system_notice" ? [turnItem] : []));
+        assert.deepEqual(
+          notes.map((item) => item.message),
+          ["Reading", "Verifying", "Checking again", "Resumed while idle"],
+        );
+        assert.isTrue(notes.every((item) => item.threadId === child.subagent.childThreadId));
+        assert.equal(notes[1]?.id, notes[0]?.id);
+        assert.equal(notes[1]?.ordinal, notes[0]?.ordinal);
+        assert.equal(new Set(notes.map((item) => item.id)).size, 3);
+      }).pipe(Effect.provide(layerAdapterTest)),
+  );
+
   // regression: #63692 nested launches waited for the next wake and took the root's identity
   it.effect("shows a nested subagent launched while the root is idle as its owner's", () =>
     Effect.gen(function* () {

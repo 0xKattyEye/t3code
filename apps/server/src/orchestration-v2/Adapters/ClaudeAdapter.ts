@@ -6687,6 +6687,8 @@ interface ActiveClaudeProviderRetry {
   readonly itemOrdinal: number;
 }
 
+const SUBAGENT_PROMPT_ORDINAL = 100;
+
 interface ActiveClaudeSubagent {
   task: OrchestrationV2Subagent;
   readonly nativeTaskType: string | undefined;
@@ -6702,6 +6704,7 @@ interface ActiveClaudeSubagent {
   readonly runToolUseId: string | null;
   readonly effort: string | undefined;
   nextChildItemOrdinal: number;
+  progressSlot?: { ordinal: number; startedAt: DateTime.Utc | null } | undefined;
   // Keyed on Claude's per-run id so a resumed run's result never replaces an earlier one.
   resultNativeItemId: string;
   resultItemOrdinal: number | null;
@@ -9960,7 +9963,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
             providerTurnId: resume.context.providerTurnId,
             runToolUseId: launchToolUseId,
             effort: undefined,
-            nextChildItemOrdinal: 100,
+            nextChildItemOrdinal: SUBAGENT_PROMPT_ORDINAL,
             resultNativeItemId: `task:${resume.taskId}:result`,
             resultItemOrdinal: null,
             lastAssistantText: null,
@@ -10706,6 +10709,13 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
                     )
                   : undefined));
           const model = input.model ?? priorTask?.model ?? null;
+          // Progress can create the task before task_started tells us its owner and depth.
+          const lateNestedStart =
+            input.reopen === true &&
+            !isReopen &&
+            existingSubagent?.task.progress !== undefined &&
+            existingSubagent.progressSlot === undefined &&
+            (yield* isNestedSubagentTask(input.taskId));
           const movesToCurrentRun =
             input.reopen === true && input.status === "running" && existingSubagent !== undefined;
           const task = {
@@ -10777,7 +10787,8 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
                 : (resumeToolUseId ?? existingSubagent.runToolUseId),
             childThread: existingSubagent?.childThread ?? null,
             effort,
-            nextChildItemOrdinal: existingSubagent?.nextChildItemOrdinal ?? 100,
+            nextChildItemOrdinal: existingSubagent?.nextChildItemOrdinal ?? SUBAGENT_PROMPT_ORDINAL,
+            progressSlot: isReopen ? undefined : existingSubagent?.progressSlot,
             resultNativeItemId:
               existingSubagent === undefined
                 ? `${nativeItemId}:result`
@@ -10940,8 +10951,61 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
               ...(existingSubagent === undefined
                 ? { workflowScript: task.workflow !== undefined }
                 : {}),
-              ordinal: existingSubagent === undefined ? 100 : ++subagent.nextChildItemOrdinal,
+              ordinal:
+                existingSubagent === undefined
+                  ? SUBAGENT_PROMPT_ORDINAL
+                  : ++subagent.nextChildItemOrdinal,
               now,
+            });
+          }
+          // A task can resume with the same tool call, without another prompt.
+          if (
+            (lateNestedStart && subagent.nextChildItemOrdinal === SUBAGENT_PROMPT_ORDINAL) ||
+            ((promptNativeItemId !== null || isReopen) &&
+              (yield* isNestedSubagentTask(input.taskId)))
+          ) {
+            subagent.progressSlot = { ordinal: subagent.nextChildItemOrdinal, startedAt: null };
+          }
+          // Nested agents can send only task_progress. Keep one note until native output arrives.
+          const slot = subagent.progressSlot;
+          const progress = lateNestedStart ? existingSubagent.task.progress : input.progress;
+          if (
+            progress &&
+            (lateNestedStart || progress !== existingSubagent?.task.progress) &&
+            input.status === "running" &&
+            workflowWithThreads === undefined &&
+            slot?.ordinal === subagent.nextChildItemOrdinal
+          ) {
+            if (slot.startedAt === null) {
+              slot.ordinal = ++subagent.nextChildItemOrdinal;
+              slot.startedAt = now;
+            }
+            const progressId = `${nativeItemId}:progress:${slot.ordinal}`;
+            yield* emitProviderEvent({
+              type: "turn_item.updated",
+              driver: CLAUDE_PROVIDER,
+              turnItem: {
+                id: idAllocator.derive.turnItemFromProviderItem({
+                  driver: CLAUDE_PROVIDER,
+                  nativeItemId: progressId,
+                }),
+                threadId: childThreadId,
+                runId: null,
+                nodeId: childRootNodeId,
+                providerThreadId: null,
+                providerTurnId: null,
+                nativeItemRef: null,
+                parentItemId: null,
+                ordinal: slot.ordinal,
+                type: "system_notice",
+                level: "info",
+                status: "completed",
+                title: null,
+                message: progress,
+                startedAt: slot.startedAt,
+                completedAt: now,
+                updatedAt: now,
+              },
             });
           }
           if (workflowWithThreads !== undefined) {
@@ -13269,6 +13333,11 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
                       ? {}
                       : { resultNativeItemId: `task:${message.task_id}:result:${message.run_id}` }),
                     resultItemOrdinal: null,
+                    // The buffered start is replayed after this task is already running.
+                    progressSlot:
+                      registered.progressSlot === undefined
+                        ? undefined
+                        : { ordinal: registered.nextChildItemOrdinal, startedAt: null },
                     task: {
                       ...priorTask,
                       status: "running",
@@ -15464,9 +15533,19 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
               !context.ignoredTaskIds.has(message.task_id) &&
               !isBackgroundTask
             ) {
+              // If progress precedes task_started, the launch already identifies the parent.
+              const ownerToolUseId =
+                message.tool_use_id === undefined
+                  ? undefined
+                  : pendingSubagentLaunchesByToolUseId.get(message.tool_use_id)?.ownerToolUseId;
+              const owner =
+                ownerToolUseId === undefined
+                  ? undefined
+                  : yield* resolveSubagentByToolUseId(context, ownerToolUseId);
               yield* updateClaudeSubagentNode({
                 context,
                 taskId: message.task_id,
+                ...(owner === undefined ? {} : { owner }),
                 ...(message.tool_use_id === undefined ? {} : { toolUseId: message.tool_use_id }),
                 ...(progress.length === 0 ? {} : { progress }),
                 workflowFrame: message,
